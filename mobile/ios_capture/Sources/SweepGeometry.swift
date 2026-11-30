@@ -656,6 +656,15 @@ struct CapturedFrame: @unchecked Sendable {
     var depthConfidence: [Float]?
 }
 
+/// A normal frame from the previous session must not unlock a restored sweep.
+struct SavedRepairAlignment {
+    private(set) var isAligned = false
+
+    mutating func observe(normal: Bool, hasRestoredAnchor: Bool) {
+        if hasRestoredAnchor && normal { isAligned = true }
+    }
+}
+
 enum SweepError: LocalizedError {
     case noFrames
     case stitchFailed

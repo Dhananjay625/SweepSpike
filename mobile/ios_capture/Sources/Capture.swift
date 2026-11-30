@@ -94,6 +94,17 @@ private final class SweepState: @unchecked Sendable {
     var frames: [CapturedFrame] = []
     var originYaw: Float = 0
     var originPosition = SIMD3<Float>(repeating: 0)
+    var sweepID = UUID()
+    var compareDetail = false
+    var detailSample: DetailSample?
+    var repairValid = false
+    var continuationPlan: ContinuationPlan?
+    var continuationPacing = ContinuationPacing()
+    var continuationStartCount = 0
+    var restorationAnchorID: UUID?
+    var lastReferenceUpdate: TimeInterval = 0
+    var savedAlignment: SavedRepairAlignment?
+    var savedWorldMap: Data?
     var hasOrigin = false
     var isActive = false
     var lastReportedTrackingIsGood: Bool?
@@ -109,7 +120,19 @@ private final class SweepState: @unchecked Sendable {
     /// Last hint published, so the 60 Hz callback only hops to the main actor on a change.
     var lastHint: String?
 
-    func begin(with plan: [CaptureTarget]) {
+    func begin(with plan: [CaptureTarget], id: UUID, compareDetail: Bool) {
+        sweepID = id
+        self.compareDetail = compareDetail
+        detailSample = nil
+        repairValid = true
+        continuationPlan = nil
+        continuationPacing = ContinuationPacing()
+        continuationStartCount = 0
+        restorationAnchorID = nil
+        lastReferenceUpdate = 0
+        savedAlignment = nil
+        savedWorldMap = nil
+        lastReportedTrackingIsGood = nil
         targets = plan
         frames = []
         frameForwards = []
@@ -189,6 +212,12 @@ final class ARCaptureManager: NSObject, ObservableObject {
     /// Where to point next to close the biggest remaining gap, e.g. "Turn left and look down".
     @Published private(set) var guidance: String?
 
+    @Published private(set) var isContinuing = false
+    @Published private(set) var isRestoringRoom = false
+    @Published private(set) var continuationAddedFrames = 0
+    @Published private(set) var continuationAim: CGPoint?
+    @Published private(set) var continuationDistance: Float?
+
     let session = ARSession()
 
     private let sessionQueue = DispatchQueue(label: "com.dm360.sweepspike.session")
@@ -212,12 +241,13 @@ final class ARCaptureManager: NSObject, ObservableObject {
         session.delegateQueue = sessionQueue
     }
 
-    func startSession() throws {
+    func startSession(initialWorldMap: ARWorldMap? = nil) throws {
         guard ARWorldTrackingConfiguration.isSupported else { throw SweepError.notSupported }
         let configuration = ARWorldTrackingConfiguration()
         configuration.worldAlignment = .gravity
         configuration.planeDetection = []
         configuration.isAutoFocusEnabled = true
+        configuration.initialWorldMap = initialWorldMap
         if let best = highestResolutionFormat() { configuration.videoFormat = best }
 
         // Ask for LiDAR-fused metric depth. This is the single capability the app was missing:
@@ -245,15 +275,31 @@ final class ARCaptureManager: NSObject, ObservableObject {
         // if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
         //     configuration.frameSemantics.insert(.sceneDepth)
         // }
+        if initialWorldMap == nil {
+            sessionQueue.async { [state] in
+                state.repairValid = false
+                state.savedAlignment = nil
+            }
+        }
         session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
     }
 
     func pauseSession() {
+        sessionQueue.async { [state] in state.repairValid = false }
         session.pause()
     }
 
-    func startSweep() {
+    func startSweep(compareDetail: Bool = false) {
+        // Discard a restored map when the user chooses a fresh capture.
+        if session.configuration is ARWorldTrackingConfiguration,
+           (session.configuration as? ARWorldTrackingConfiguration)?.initialWorldMap != nil {
+            try? startSession()
+        }
         let plan = CaptureTarget.makePlan()
+        isContinuing = false
+        isRestoringRoom = false
+        continuationAim = nil
+        continuationDistance = nil
         targets = plan
         isSweeping = true
         sweepID = UUID()
@@ -264,29 +310,200 @@ final class ARCaptureManager: NSObject, ObservableObject {
         isDrifting = false
         guidance = nil
         status = "Turn slowly on the spot. Keep your feet planted."
-        sessionQueue.async { [state] in state.begin(with: plan) }
+        let id = sweepID
+        sessionQueue.async { [state] in state.begin(with: plan, id: id, compareDetail: compareDetail) }
+    }
+
+    /// Reserve room for a continued sweep without unbounded raw-frame memory.
+    private nonisolated static let continuationFrameLimit = min(240, max(120,
+        Int(ProcessInfo.processInfo.physicalMemory / 16 / UInt64(1024 * 768 * 4))))
+
+    func archiveWorldMap() async -> Data? {
+        let id = sweepID
+        let previous: Data? = await withCheckedContinuation { continuation in
+            sessionQueue.async { [state] in
+                continuation.resume(returning: state.sweepID == id ? state.savedWorldMap : nil)
+            }
+        }
+        guard await canResumeRepair(sweepID: id) else { return previous }
+        let refreshed: Data? = await withCheckedContinuation { continuation in
+            session.getCurrentWorldMap { map, _ in
+                let data = map.flatMap { try? NSKeyedArchiver.archivedData(withRootObject: $0, requiringSecureCoding: true) }
+                continuation.resume(returning: data)
+            }
+        }
+        let data = refreshed ?? previous
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            sessionQueue.async { [state] in
+                if state.sweepID == id { state.savedWorldMap = data }
+                continuation.resume()
+            }
+        }
+        return data
+    }
+
+    func discardInactiveSweep() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            sessionQueue.async { [state] in
+                if !state.isActive {
+                    state.frames = []
+                    state.frameForwards = []
+                    state.detailSample = nil
+                    state.hasOrigin = false
+                    state.repairValid = false
+                    state.savedAlignment = nil
+                    state.restorationAnchorID = nil
+                    state.continuationPlan = nil
+                    state.savedWorldMap = nil
+                    state.coverage.reset()
+                }
+                continuation.resume()
+            }
+        }
+    }
+
+    func canResumeRepair(sweepID: UUID) async -> Bool {
+        await withCheckedContinuation { continuation in
+            sessionQueue.async { [state] in
+                continuation.resume(returning: state.sweepID == sweepID && state.hasOrigin && state.repairValid && !state.isActive)
+            }
+        }
+    }
+
+    func restoreContinuation(_ saved: SavedSweep) async -> String? {
+        guard saved.frames.count < Self.continuationFrameLimit else {
+            return "The repair photo limit was reached. Start a new sweep for more coverage."
+        }
+        guard let data = saved.worldMap,
+              let map = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: data) else {
+            return "This sweep has no saved room tracking. You can review its gaps, but a new sweep is needed to capture them."
+        }
+        guard let mask = saved.result.missedAreas else { return "The saved sweep has no missed-area map." }
+        let marker = ARAnchor(name: "SweepSpike continuation", transform: matrix_identity_float4x4)
+        map.anchors = map.anchors.filter { $0.name != "SweepSpike continuation" } + [marker]
+        let markerID = marker.identifier
+        let remainingTargets: [CaptureTarget] = await withCheckedContinuation { continuation in
+            sessionQueue.async { [state] in
+                guard let plan = ContinuationPlan(mask: mask, originYaw: saved.originYaw), plan.remainingCount > 0 else {
+                    continuation.resume(returning: [])
+                    return
+                }
+                state.begin(with: [], id: saved.id, compareDetail: false)
+                state.continuationPlan = plan
+                state.targets = state.continuationPlan?.targets ?? []
+                state.continuationStartCount = saved.frames.count
+                state.restorationAnchorID = markerID
+                state.frames = saved.frames
+                state.originYaw = saved.originYaw
+                state.originPosition = saved.originPosition
+                state.hasOrigin = true
+                state.repairValid = false
+                state.savedAlignment = SavedRepairAlignment()
+                state.savedWorldMap = saved.worldMap
+                for frame in saved.frames {
+                    let rotation = simd_float3x3(columns: (
+                        SIMD3(frame.transform.columns.0.x, frame.transform.columns.0.y, frame.transform.columns.0.z),
+                        SIMD3(frame.transform.columns.1.x, frame.transform.columns.1.y, frame.transform.columns.1.z),
+                        SIMD3(frame.transform.columns.2.x, frame.transform.columns.2.y, frame.transform.columns.2.z)))
+                    state.frameForwards.append(-rotation.columns.2)
+                    state.coverage.add(rotation: rotation,
+                        halfFOVx: atan(Float(frame.width) / (2 * frame.intrinsics[0][0])),
+                        halfFOVy: atan(Float(frame.height) / (2 * frame.intrinsics[1][1])))
+                }
+                continuation.resume(returning: state.targets)
+            }
+        }
+        guard !remainingTargets.isEmpty else { return "No missed areas remain in this panorama." }
+        session.pause()
+        do { try startSession(initialWorldMap: map) }
+        catch { return error.localizedDescription }
+        sweepID = saved.id
+        sweepOriginYaw = saved.originYaw
+        sweepOriginPosition = saved.originPosition
+        sweepOriginEstablished = false
+        targets = remainingTargets
+        frameCount = saved.frames.count
+        sweepCoverage = Float(saved.result.coverage)
+        sweepOverlap = 0
+        isDrifting = false
+        guidance = nil
+        trackingIsGood = false
+        isContinuing = true
+        isRestoringRoom = true
+        continuationAddedFrames = 0
+        continuationAim = nil
+        continuationDistance = nil
+        isSweeping = true
+        status = "Match the live camera to the saved room below. Slowly look around — scanning starts when the room is recognised."
+        return nil
+    }
+
+    func resumeContinuation(sweepID: UUID, mask: CGImage) async -> String? {
+        guard let frame = session.currentFrame, case .normal = frame.camera.trackingState else {
+            return "Tracking is settling. Slowly look around the room, then try Continue scanning again."
+        }
+        let outcome: (String?, [CaptureTarget]) = await withCheckedContinuation { continuation in
+            sessionQueue.async { [state] in
+                guard state.sweepID == sweepID, state.hasOrigin, !state.isActive, state.repairValid else {
+                    continuation.resume(returning: ("Tracking changed. Reopen the saved sweep to continue.", []))
+                    return
+                }
+                guard state.frames.count < Self.continuationFrameLimit else {
+                    continuation.resume(returning: ("The photo limit was reached. Save this panorama and start a new sweep.", []))
+                    return
+                }
+                guard let plan = ContinuationPlan(mask: mask, originYaw: state.originYaw), plan.remainingCount > 0 else {
+                    continuation.resume(returning: ("No missed areas remain in this panorama.", []))
+                    return
+                }
+                state.continuationPlan = plan
+                state.targets = plan.targets
+                state.continuationPacing = ContinuationPacing()
+                state.continuationStartCount = state.frames.count
+                state.lastHint = nil
+                state.smoothCount = 0
+                state.lastForward = nil
+                state.lastReferenceUpdate = 0
+                state.isActive = true
+                continuation.resume(returning: (nil, state.targets))
+            }
+        }
+        guard outcome.0 == nil else { return outcome.0 }
+        targets = outcome.1
+        guidance = nil
+        isContinuing = true
+        isRestoringRoom = false
+        continuationAddedFrames = 0
+        continuationAim = nil
+        continuationDistance = nil
+        status = "Continue where you left off. Turn slowly toward the pink areas in the saved panorama."
+        isSweeping = true
+        return nil
     }
 
     /// Ends the sweep and hands back the frames for stitching off the main actor.
-    func finishSweep() async -> (frames: [CapturedFrame], originYaw: Float, originPosition: SIMD3<Float>) {
+    func finishSweep() async -> (frames: [CapturedFrame], originYaw: Float, originPosition: SIMD3<Float>, detailSample: DetailSample?, unchangedRepair: Bool) {
         isSweeping = false
-        let result: (frames: [CapturedFrame], originYaw: Float, origin: SIMD3<Float>?) =
+        isRestoringRoom = false
+        let result: (frames: [CapturedFrame], originYaw: Float, origin: SIMD3<Float>?, sample: DetailSample?, wasRepair: Bool, unchanged: Bool) =
             await withCheckedContinuation { continuation in
                 sessionQueue.async { [state] in
                     state.isActive = false
                     continuation.resume(returning: (
                         state.frames,
                         state.originYaw,
-                        state.hasOrigin ? state.originPosition : nil
+                        state.hasOrigin ? state.originPosition : nil,
+                        state.detailSample, state.continuationPlan != nil,
+                        state.continuationPlan != nil && state.frames.count == state.continuationStartCount
                     ))
                 }
             }
-        if let origin = result.origin { completedSweepPositions.append(origin) }
-        status = "Sweep finished with \(result.frames.count) frames."
+        if !result.wasRepair, let origin = result.origin { completedSweepPositions.append(origin) }
+        status = result.unchanged ? "No new areas were captured. Your previous panorama is available." : "Sweep finished with \(result.frames.count) frames."
         // The origin is now part of the contract: the stitcher measures every frame's
         // translation against it to correct parallax, so a stitch that did not know it
         // would silently fall back to the rotation-only model.
-        return (result.frames, result.originYaw, result.origin ?? .zero)
+        return (result.frames, result.originYaw, result.origin ?? .zero, result.sample, result.unchanged)
     }
 
     func resetSweepHistory() {
@@ -306,12 +523,47 @@ final class ARCaptureManager: NSObject, ObservableObject {
 // MARK: - ARSessionDelegate
 
 extension ARCaptureManager: ARSessionDelegate {
+    nonisolated func sessionWasInterrupted(_ session: ARSession) {
+        invalidateRepair()
+    }
+
+    nonisolated func session(_ session: ARSession, didFailWithError error: Error) {
+        invalidateRepair()
+    }
+
+    nonisolated private func invalidateRepair() {
+        guard state.hasOrigin, state.repairValid else { return }
+        state.repairValid = false
+        if state.isActive, state.continuationPlan != nil {
+            Task { @MainActor [weak self] in
+                self?.guidance = nil
+                self?.status = "Tracking was lost. Finish to keep the captured frames."
+            }
+        }
+    }
+
     /// Runs on `sessionQueue`. ARKit drops frames while this is busy, which is the
     /// backpressure we want: conversion is far slower than 60 Hz.
     nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let camera = frame.camera
         let isNormal: Bool
         if case .normal = camera.trackingState { isNormal = true } else { isNormal = false }
+        if var alignment = state.savedAlignment {
+            let restoredAnchorVisible = state.restorationAnchorID.map { id in
+                frame.anchors.contains { $0.identifier == id }
+            } ?? false
+            alignment.observe(normal: isNormal, hasRestoredAnchor: restoredAnchorVisible)
+            state.savedAlignment = alignment
+            guard alignment.isAligned else { return }
+            state.savedAlignment = nil
+            state.repairValid = true
+            Task { @MainActor [weak self] in
+                self?.sweepOriginEstablished = true
+                self?.isRestoringRoom = false
+                self?.status = "Room recognised. Keep the lens near the original spot and scan the remaining pink areas."
+            }
+        }
+        if !isNormal { invalidateRepair() }
         if state.lastReportedTrackingIsGood != isNormal {
             state.lastReportedTrackingIsGood = isNormal
             Task { @MainActor [weak self] in self?.trackingIsGood = isNormal }
@@ -328,6 +580,9 @@ extension ARCaptureManager: ARSessionDelegate {
             if wasWarning { Task { @MainActor [weak self] in self?.isDrifting = false } }
             return
         }
+
+        let continuing = state.continuationPlan != nil
+        if continuing && !state.repairValid { return }
 
         let transform = camera.transform
         let position = SIMD3(transform.columns.3.x, transform.columns.3.y, transform.columns.3.z)
@@ -359,10 +614,28 @@ extension ARCaptureManager: ARSessionDelegate {
         // instruction has to track where the phone is pointing in real time to be usable.
         // Cheap: at most 44 dot products. Only crosses to the main actor when the wording
         // actually changes, so a steady aim costs nothing.
-        let hint = state.nextTargetHint(forward: forward)
+        let distance = simd_distance(position, state.originPosition)
+        if continuing, frame.timestamp - state.lastReferenceUpdate >= 0.12 {
+            state.lastReferenceUpdate = frame.timestamp
+            let local = SweepFrame.toLocal(forward, originYaw: state.originYaw)
+            let aim = CGPoint(x: CGFloat((SweepFrame.yaw(of: local) / .pi + 1) / 2),
+                              y: CGFloat(0.5 - asin(max(-1, min(1, local.y))) / .pi))
+            Task { @MainActor [weak self] in
+                self?.continuationAim = aim
+                self?.continuationDistance = distance
+            }
+        }
+        var hint = state.nextTargetHint(forward: forward)
+        if continuing {
+            if distance > CaptureQuality.driftHardLimitMeters {
+                hint = "Move closer to the original capture spot."
+            } else if state.continuationPlan?.remainingCount == 0 {
+                hint = "Guide areas covered — finish to update the panorama."
+            }
+        }
         if hint != state.lastHint {
             state.lastHint = hint
-            Task { @MainActor [weak self] in self?.guidance = hint }
+            Task { @MainActor [weak self, hint] in self?.guidance = hint }
         }
 
         // Drift is judged on EVERY tracked frame, before any of the storage gates below.
@@ -446,7 +719,8 @@ extension ARCaptureManager: ARSessionDelegate {
             }
         }
 
-        guard state.frames.count < CaptureQuality.maxStoredFrames else { return }
+        let frameLimit = continuing ? Self.continuationFrameLimit : CaptureQuality.maxStoredFrames
+        guard state.frames.count < frameLimit else { return }
         guard state.smoothCount >= CaptureQuality.smoothFramesRequired else { return }
 
         // Price drift, do not ban it. Moving the viewpoint really is what smears near
@@ -457,7 +731,7 @@ extension ARCaptureManager: ARSessionDelegate {
         guard drift <= CaptureQuality.driftHardLimitMeters else { return }
 
         // This view must be a genuinely new DIRECTION...
-        guard state.isFarFromStoredFrames(forward) else { return }
+        guard continuing || state.isFarFromStoredFrames(forward) else { return }
 
         let rotation = simd_float3x3(
             SIMD3(transform.columns.0.x, transform.columns.0.y, transform.columns.0.z),
@@ -476,7 +750,14 @@ extension ARCaptureManager: ARSessionDelegate {
         // nothing, and buying 45 of those is exactly how the last run finished its budget
         // with 12.9% of the room never seen. Once the sphere is closed the same gate
         // switches to buying second views, which is what the seam blend runs on.
-        if state.frames.count >= Int(Float(CaptureQuality.maxStoredFrames)
+        if continuing {
+            guard state.continuationPacing.allows(rotation: rotation, timestamp: frame.timestamp) else { return }
+            guard state.continuationPlan?.containsVisibleGap(rotation: rotation,
+                intrinsics: camera.intrinsics,
+                width: CVPixelBufferGetWidth(frame.capturedImage),
+                height: CVPixelBufferGetHeight(frame.capturedImage)) == true else { return }
+        }
+        if !continuing, state.frames.count >= Int(Float(CaptureQuality.maxStoredFrames)
             * CaptureQuality.noveltyGateFraction) {
             let depth: UInt16 = state.coverage.coverage >= CaptureQuality.goodCoverage ? 2 : 1
             let novelty = state.coverage.novelty(
@@ -563,6 +844,13 @@ extension ARCaptureManager: ARSessionDelegate {
             maxDimension: CaptureConfig.storedFrameMaxDimension
         ) else { return }
 
+        // Admission uses the full camera buffer. Recheck after rounding the stored
+        // dimensions so an edge-only gap cannot consume photos without clearing a ray.
+        if let plan = state.continuationPlan {
+            guard plan.containsVisibleGap(rotation: rotation, intrinsics: converted.intrinsics,
+                width: converted.width, height: converted.height) else { return }
+        }
+
         let depth = Self.extractDepth(from: frame)
         state.frames.append(CapturedFrame(
             width: converted.width,
@@ -576,6 +864,16 @@ extension ARCaptureManager: ARSessionDelegate {
             depthHeight: depth?.height ?? 0,
             depthConfidence: depth?.confidence
         ))
+        if state.compareDetail, state.frames.count == 1, let stored = state.frames.last {
+            state.detailSample = DetailSample.make(buffer: frame.capturedImage, stored: stored, originYaw: state.originYaw)
+        }
+        let continuing = state.continuationPlan != nil
+        if continuing {
+            state.continuationPacing.record(rotation: rotation, timestamp: frame.timestamp)
+            state.continuationPlan?.record(rotation: rotation, intrinsics: converted.intrinsics,
+                width: converted.width, height: converted.height)
+            state.targets = state.continuationPlan?.targets ?? []
+        }
         state.frameForwards.append(forward)
 
         // Fold this frame into the coverage map, then let the guidance markers follow the
@@ -588,13 +886,15 @@ extension ARCaptureManager: ARSessionDelegate {
         // Again here, because this frame has just been folded into the map and may have
         // covered a target that the pass before the storage gates could not yet see. Same
         // routine, so the two can never disagree about what "covered" means.
-        _ = state.markCoveredTargets()
+        if !continuing { _ = state.markCoveredTargets() }
 
         let snapshot = state.targets
         let coverage = state.coverage.coverage
         let overlap = state.coverage.overlap
         let stored = state.frames.count
-        let atCapacity = stored >= CaptureQuality.maxStoredFrames
+        let atCapacity = stored >= (continuing ? Self.continuationFrameLimit : CaptureQuality.maxStoredFrames)
+        let added = continuing ? stored - state.continuationStartCount : 0
+        let remaining = state.continuationPlan?.remainingCount ?? 0
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -602,7 +902,15 @@ extension ARCaptureManager: ARSessionDelegate {
             self.sweepCoverage = coverage
             self.sweepOverlap = overlap
             self.frameCount = stored
-            if atCapacity {
+            if continuing {
+                self.continuationAddedFrames = added
+                self.status = atCapacity
+                    ? "Photo limit reached. Finish to update your panorama."
+                    : remaining == 0
+                        ? "Remaining guide areas captured. Finish to update your panorama."
+                        : "\(added) new photos added. Keep scanning the remaining areas, then finish."
+                if remaining == 0 || atCapacity { self.guidance = nil }
+            } else if atCapacity {
                 // Say what was and was not reached. "Memory full" alone reads as a crash
                 // to the user who is still being told to turn toward white markers they
                 // can no longer capture.

@@ -1,5 +1,8 @@
 import ARKit
 import Photos
+import PhotosUI
+import UniformTypeIdentifiers
+import ImageIO
 import SceneKit
 import SwiftUI
 import UIKit
@@ -25,10 +28,32 @@ final class StitchProgressModel: ObservableObject {
 struct ContentView: View {
     @StateObject private var manager = ARCaptureManager()
     @StateObject private var progress = StitchProgressModel()
-    @State private var panorama: PanoramaStitcher.Result?
+    @State private var panorama: CGImage?
+    @State private var detailSample: DetailSample?
+    @State private var finishedSweepID: UUID?
+    @State private var showingDetailInstructions = false
+    @State private var captureResult: PanoramaStitcher.Result?
+    @State private var showingSavedSweeps = false
+    @State private var selectedSavedSweep: UUID?
+    @State private var savedSweepID: UUID?
+    @State private var repairNotice: String?
+    @State private var showingProjects = false
+    @State private var showingPhotos = false
+    @State private var selectedPhotoProvider: NSItemProvider?
+    @State private var showingFiles = false
+    @State private var isImporting = false
     @State private var isStitching = false
     @State private var errorMessage: String?
-    @State private var showPanorama = false
+    private struct Preview: Identifiable {
+        let id = UUID()
+        let image: CGImage
+        let result: PanoramaStitcher.Result?
+        let detail: DetailSample?
+        let sweepID: UUID?
+        let savedID: UUID?
+        let notice: String?
+    }
+    @State private var preview: Preview?
 
     private var errorBinding: Binding<Bool> {
         Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })
@@ -42,7 +67,14 @@ struct ContentView: View {
             VStack {
                 statusBar
                 Spacer()
-                if isStitching { stitchingIndicator } else { controls }
+                if manager.isSweeping, manager.isContinuing, let panorama {
+                    ContinuationReference(image: panorama, mask: captureResult?.missedAreas,
+                        aim: manager.continuationAim, recognising: manager.isRestoringRoom,
+                        addedFrames: manager.continuationAddedFrames, distance: manager.continuationDistance)
+                }
+                if isStitching { stitchingIndicator }
+                else if isImporting { ProgressView("Opening panorama…").padding().background(.regularMaterial) }
+                else { controls }
             }
             .padding()
         }
@@ -54,9 +86,102 @@ struct ContentView: View {
             }
         }
         .onDisappear { manager.pauseSession() }
-        .sheet(isPresented: $showPanorama) {
-            if let panorama {
-                PanoramaPreview(result: panorama) { message in errorMessage = message }
+        .sheet(item: $preview) { item in
+            PanoramaPreview(image: item.image, result: item.result, detailSample: item.detail, savedSweepID: item.savedID, repairNotice: item.notice) {
+                guard let id = item.sweepID else { return "Start a new sweep to capture this area." }
+                let error: String?
+                if await manager.canResumeRepair(sweepID: id), let mask = item.result?.missedAreas {
+                    error = await manager.resumeContinuation(sweepID: id, mask: mask)
+                } else if let savedID = item.savedID {
+                    do {
+                        await manager.discardInactiveSweep()
+                        let saved = try await SavedSweepStore.shared.load(savedID)
+                        error = await manager.restoreContinuation(saved)
+                    } catch {
+                        return "Could not open the saved repair data: \(error.localizedDescription)"
+                    }
+                } else {
+                    error = "This capture session is no longer available. Open its saved sweep to resume repair."
+                }
+                if error == nil { preview = nil }
+                return error
+            }
+        }
+        .sheet(isPresented: $showingProjects) { ProjectsView(currentPanorama: nil) }
+        .sheet(isPresented: $showingSavedSweeps, onDismiss: {
+            guard let id = selectedSavedSweep else { return }
+            selectedSavedSweep = nil
+            Task { await openSavedSweep(id) }
+        }) {
+            SavedSweepsView { id in
+                selectedSavedSweep = id
+                showingSavedSweeps = false
+            }
+        }
+        .alert("Compare capture detail", isPresented: $showingDetailInstructions) {
+            Button("Start detail test") { manager.startSweep(compareDetail: true) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Aim at lettering or a doorframe. Hold still for the first photo, then sweep normally. Compare the camera, stored frame, and stitched detail in the preview.")
+        }
+        .sheet(isPresented: $showingPhotos, onDismiss: {
+            guard let provider = selectedPhotoProvider else { return }
+            selectedPhotoProvider = nil
+            Task {
+                await importImage {
+                    let type = provider.registeredTypeIdentifiers.first {
+                        UTType($0)?.conforms(to: .image) == true
+                    } ?? UTType.image.identifier
+                    do {
+                        return try await withCheckedThrowingContinuation { continuation in
+                            provider.loadFileRepresentation(forTypeIdentifier: type) { url, error in
+                                guard let url else {
+                                    continuation.resume(throwing: error ?? PanoramaImport.Failure.unreadable)
+                                    return
+                                }
+                                // The provider removes this file when the callback returns.
+                                do {
+                                    let image = try PanoramaImport.read(CGImageSourceCreateWithURL(url as CFURL, nil))
+                                    continuation.resume(returning: image)
+                                } catch {
+                                    continuation.resume(throwing: error)
+                                }
+                            }
+                        }
+                    } catch {
+                        return try await withCheckedThrowingContinuation { continuation in
+                            provider.loadDataRepresentation(forTypeIdentifier: type) { data, dataError in
+                                do {
+                                    guard let data else {
+                                        throw dataError ?? error
+                                    }
+                                    let image = try PanoramaImport.read(CGImageSourceCreateWithData(data as CFData, nil))
+                                    continuation.resume(returning: image)
+                                } catch {
+                                    continuation.resume(throwing: error)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }) {
+            PanoramaPhotoPicker { provider in
+                selectedPhotoProvider = provider
+                showingPhotos = false
+            }
+            .ignoresSafeArea()
+        }
+        .fileImporter(isPresented: $showingFiles, allowedContentTypes: [.image]) { selection in
+            Task {
+                await importImage {
+                    let url = try selection.get()
+                    return try await Task.detached {
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                        return try PanoramaImport.read(CGImageSourceCreateWithURL(url as CFURL, nil))
+                    }.value
+                }
             }
         }
         .alert("Something went wrong", isPresented: errorBinding) {
@@ -145,36 +270,118 @@ struct ContentView: View {
     }
 
     private var controls: some View {
-        HStack(spacing: 12) {
-            if manager.isSweeping {
-                Button("Finish Sweep") { Task { await finishSweep() } }
-                    .buttonStyle(PrimaryButtonStyle(tint: .green))
-            } else {
-                Button("Start Sweep") { manager.startSweep() }
-                    .buttonStyle(PrimaryButtonStyle(tint: .blue))
+        VStack(spacing: 10) {
+            if !manager.isSweeping {
+                HStack {
+                    Menu {
+                        Button("Saved sweeps") { showingSavedSweeps = true }
+                        Button("Choose from Photos") { showingPhotos = true }
+                        Button("Open from Files") { showingFiles = true }
+                    } label: { Label("Open panorama", systemImage: "photo") }
+                    Spacer()
+                    Button { showingProjects = true } label: { Label("Projects", systemImage: "folder") }
+                }
+                .padding(12)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
             }
-
-            if panorama != nil, !manager.isSweeping {
-                Button("View") { showPanorama = true }
-                    .buttonStyle(PrimaryButtonStyle(tint: .indigo))
+            HStack(spacing: 12) {
+                if manager.isSweeping {
+                    Button(manager.isContinuing ? "Finish and update" : "Finish Sweep") { Task { await finishSweep() } }
+                        .buttonStyle(PrimaryButtonStyle(tint: .green))
+                } else {
+                    Button("Start Sweep") { manager.startSweep() }
+                        .buttonStyle(PrimaryButtonStyle(tint: .blue))
+                    Menu {
+                        Button("Start detail comparison") { showingDetailInstructions = true }
+                    } label: {
+                        Image(systemName: "ellipsis.circle").padding(10)
+                    }
+                    .accessibilityLabel("Capture options")
+                    .background(.regularMaterial, in: Circle())
+                }
+                if panorama != nil, !manager.isSweeping {
+                    Button("View") { presentPreview() }
+                        .buttonStyle(PrimaryButtonStyle(tint: .indigo))
+                }
             }
         }
+    }
+
+    private func presentPreview() {
+        guard let panorama else { return }
+        preview = Preview(image: panorama, result: captureResult, detail: detailSample, sweepID: finishedSweepID, savedID: savedSweepID, notice: repairNotice)
+    }
+
+    @MainActor
+    private func importImage(_ read: () async throws -> PanoramaImport.Opened) async {
+        isImporting = true
+        defer { isImporting = false }
+        do {
+            let opened = try await read()
+            if let id = opened.sweepID {
+                do {
+                    applySavedSweep(try await SavedSweepStore.shared.loadPreview(id))
+                    return
+                } catch {
+                    repairNotice = "The original sweep data is unavailable on this phone. This photo can be viewed, but its missed areas cannot be recovered."
+                }
+            } else {
+                repairNotice = "This photo contains only the finished panorama. Missed-area review and recapture need its original saved sweep. New sweeps are saved automatically under Open panorama → Saved sweeps."
+            }
+            finishedSweepID = nil
+            savedSweepID = nil
+            detailSample = nil
+            captureResult = nil
+            panorama = opened.image
+            presentPreview()
+        } catch where (error as NSError).code == NSUserCancelledError {
+            return
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func openSavedSweep(_ id: UUID) async {
+        isImporting = true
+        defer { isImporting = false }
+        do { applySavedSweep(try await SavedSweepStore.shared.loadPreview(id)) }
+        catch { errorMessage = "Could not open this saved sweep: \(error.localizedDescription)" }
+    }
+
+    @MainActor
+    private func applySavedSweep(_ saved: SavedSweepPreview) {
+        savedSweepID = saved.id
+        finishedSweepID = saved.id
+        detailSample = nil
+        captureResult = saved.result
+        panorama = saved.result.image
+        repairNotice = !saved.hasWorldMap
+            ? "Missed areas are saved. Room tracking was unavailable, so later recapture needs a new sweep."
+            : "Saved for gap repair. Continue scanning from the same room and original lens position."
+        presentPreview()
     }
 
     // MARK: Actions
 
     @MainActor
     private func finishSweep() async {
+        guard manager.isSweeping, !isStitching else { return }
+        progress.fraction = 0
+        isStitching = true
+        defer { isStitching = false }
+
         let sweep = await manager.finishSweep()
+        if sweep.unchangedRepair {
+            errorMessage = manager.status
+            return
+        }
         guard !sweep.frames.isEmpty else {
             errorMessage = SweepError.noFrames.localizedDescription
             return
         }
 
-        progress.fraction = 0
-        isStitching = true
-        defer { isStitching = false }
-
+        let worldMap = await manager.archiveWorldMap()
         let frames = sweep.frames
         let originYaw = sweep.originYaw
         let originPosition = sweep.originPosition
@@ -191,8 +398,23 @@ struct ContentView: View {
             errorMessage = SweepError.stitchFailed.localizedDescription
             return
         }
-        panorama = result
-        showPanorama = true
+        finishedSweepID = manager.sweepID
+        detailSample = sweep.detailSample
+        captureResult = result
+        panorama = result.image
+        let saved = SavedSweep(id: manager.sweepID, frames: frames, originYaw: originYaw,
+            originPosition: originPosition, result: result, worldMap: worldMap)
+        do {
+            try await SavedSweepStore.shared.save(saved)
+            savedSweepID = saved.id
+            repairNotice = worldMap == nil
+                ? "Saved locally with missed areas. Room tracking was unavailable; repair is available while this capture session remains active."
+                : "Saved automatically. Reopen from Saved sweeps or its Photos copy and tap Continue scanning."
+        } catch {
+            savedSweepID = nil
+            repairNotice = "The panorama is ready, but its repair data could not be saved: \(error.localizedDescription). Save to Photos before leaving."
+        }
+        presentPreview()
     }
 }
 
@@ -213,11 +435,23 @@ private struct PrimaryButtonStyle: ButtonStyle {
 // MARK: - Panorama preview
 
 struct PanoramaPreview: View {
-    let result: PanoramaStitcher.Result
-    let onError: (String) -> Void
+    let image: CGImage
+    let result: PanoramaStitcher.Result?
+    let detailSample: DetailSample?
+    var savedSweepID: UUID? = nil
+    var repairNotice: String? = nil
+    let onContinue: () async -> String?
+    @State private var continuing = false
+    @State private var previewError: String?
+    @State private var showingProjects = false
 
     @Environment(\.dismiss) private var dismiss
-    @State private var saveLabel = "Save to Photos"
+    private enum SaveState: String {
+        case ready = "Save to Photos"
+        case saving = "Saving…"
+        case saved = "Saved"
+    }
+    @State private var saveState = SaveState.ready
     @State private var shareItem: ShareItem?
     /// Hides every control so the panorama has the whole screen. The point of a 360 capture
     /// is the feeling of standing in the room, and a 320-point-high box in the middle of a
@@ -229,51 +463,86 @@ struct PanoramaPreview: View {
     /// on tap. Without the auto-hide the exit button is a permanent blemish; without the
     /// tap-to-restore the user is stranded in a view with no way out.
     @State private var showImmersiveControls = true
+    @State private var controlsInteraction = 0
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
-                panorama
-                    .frame(height: 320)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                    .overlay(alignment: .bottom) {
-                        Text("Drag to look around")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.8))
-                            .padding(6)
-                    }
-                    .overlay(alignment: .topTrailing) {
-                        Button {
-                            isImmersive = true
-                            showImmersiveControls = true
-                            scheduleControlsHide()
-                        } label: {
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.body.bold())
-                                .foregroundStyle(.white)
-                                .padding(10)
-                                .background(.black.opacity(0.5), in: Circle())
+            ScrollView {
+                VStack(spacing: 16) {
+                    panorama
+                        .frame(height: 320)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .overlay(alignment: .bottom) {
+                            Text("Drag to look around")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.8))
+                                .padding(6)
                         }
-                        .padding(8)
-                        .accessibilityLabel("View full screen")
+                        .overlay(alignment: .topTrailing) {
+                            Button {
+                                isImmersive = true
+                                showImmersiveControls = true
+                            } label: {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.body.bold())
+                                    .foregroundStyle(.white)
+                                    .padding(10)
+                                    .background(.black.opacity(0.5), in: Circle())
+                            }
+                            .padding(8)
+                            .accessibilityLabel("View full screen")
+                        }
+                    Text(coverageSummary)
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal)
+
+                    HStack(spacing: 12) {
+                        Button(saveState.rawValue) { Task { await save() } }
+                            .buttonStyle(PrimaryButtonStyle(tint: .blue))
+                            .disabled(saveState != .ready)
+                        Button("Share") { shareItem = exportForSharing() }
+                            .buttonStyle(PrimaryButtonStyle(tint: .indigo))
                     }
-                Text(coverageSummary)
-                    .font(.footnote.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
                     .padding(.horizontal)
 
-                HStack(spacing: 12) {
-                    Button(saveLabel) { Task { await save() } }
-                        .buttonStyle(PrimaryButtonStyle(tint: .blue))
-                    Button("Share") { shareItem = exportForSharing() }
-                        .buttonStyle(PrimaryButtonStyle(tint: .indigo))
+                    if let repairNotice {
+                        Text(repairNotice)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal)
+                    }
+                    if let mask = result?.missedAreas {
+                        Button(continuing ? "Opening scanner…" : "Continue scanning") {
+                            continuing = true
+                            Task {
+                                previewError = await onContinue()
+                                continuing = false
+                            }
+                        }
+                        .buttonStyle(PrimaryButtonStyle(tint: .green))
+                        .disabled(continuing)
+                        .padding(.horizontal)
+                        NavigationLink("Review missed areas") {
+                            GapReview(image: image, mask: mask, onContinue: onContinue)
+                        }
+                    }
+                    if let detailSample {
+                        NavigationLink("Compare detail") {
+                            DetailComparisonView(sample: detailSample, panorama: image)
+                        }
+                    }
+                    Button { showingProjects = true } label: {
+                        Label("Save to project", systemImage: "folder.badge.plus")
+                    }
                 }
-                .padding(.horizontal)
-
-                Spacer()
+                .padding(.vertical)
             }
-            .padding(.top)
+            .sheet(isPresented: $showingProjects) { ProjectsView(currentPanorama: image) }
+            .alert("Panorama", isPresented: Binding(get: { previewError != nil }, set: { if !$0 { previewError = nil } })) {
+                Button("OK") { previewError = nil }
+            } message: { Text(previewError ?? "") }
             .navigationTitle("Panorama")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -289,7 +558,11 @@ struct PanoramaPreview: View {
     }
 
     private var panorama: some View {
-        SphericalPanoramaView(image: result.image)
+        SphericalPanoramaView(image: image) {
+            guard isImmersive else { return }
+            showImmersiveControls = true
+            controlsInteraction += 1
+        }
     }
 
     /// The panorama with nothing else on screen. `.ignoresSafeArea()` is what makes it
@@ -331,15 +604,11 @@ struct PanoramaPreview: View {
         // the camera, so this is a tap gesture on the stack rather than a button overlay.
         .onTapGesture {
             withAnimation(.easeInOut(duration: 0.2)) { showImmersiveControls = true }
-            scheduleControlsHide()
+            controlsInteraction += 1
         }
-        .onAppear { scheduleControlsHide() }
-    }
-
-    private func scheduleControlsHide() {
-        Task {
+        .task(id: controlsInteraction) {
             try? await Task.sleep(nanoseconds: 2_500_000_000)
-            guard isImmersive else { return }
+            guard !Task.isCancelled else { return }
             withAnimation(.easeInOut(duration: 0.4)) { showImmersiveControls = false }
         }
     }
@@ -355,6 +624,7 @@ struct PanoramaPreview: View {
     /// from a genuine capture. If the number is not the whole sphere, say what filled
     /// the rest, or the image quietly overstates itself.
     private var coverageSummary: String {
+        guard let result else { return "Imported panorama" }
         let percent = result.coverage * 100
         let head = String(format: "%d frames · %.1f%% of the sphere captured",
                           result.frameCount, percent)
@@ -370,17 +640,18 @@ struct PanoramaPreview: View {
     /// format from the 2:1 aspect ratio, and a human needs to recognise it too.
     @MainActor
     private func exportForSharing() -> ShareItem? {
-        let image = UIImage(cgImage: result.image)
-        guard let data = image.jpegData(compressionQuality: 0.9) else {
-            onError("The panorama could not be encoded for sharing.")
+        let data: Data
+        do { data = try SavedSweepStore.jpegData(image, sweepID: savedSweepID) }
+        catch {
+            previewError = "The panorama could not be encoded for sharing."
             return nil
         }
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("sweep-panorama-equirect-4096x2048.jpg")
+            .appendingPathComponent("sweep-panorama-\(self.image.width)x\(self.image.height).jpg")
         do {
             try data.write(to: url, options: .atomic)
         } catch {
-            onError("Could not prepare the panorama for sharing: \(error.localizedDescription)")
+            previewError = "Could not prepare the panorama for sharing: \(error.localizedDescription)"
             return nil
         }
         return ShareItem(url: url)
@@ -388,19 +659,23 @@ struct PanoramaPreview: View {
 
     @MainActor
     private func save() async {
+        guard saveState == .ready else { return }
+        saveState = .saving
+        defer { if saveState == .saving { saveState = .ready } }
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
-            onError("Photo library access was denied, so the panorama could not be saved.")
+            previewError = "Photo library access was denied, so the panorama could not be saved."
             return
         }
-        let image = UIImage(cgImage: result.image)
         do {
+            let data = try SavedSweepStore.jpegData(image, sweepID: savedSweepID)
             try await PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.creationRequestForAsset(from: image)
+                let request = PHAssetCreationRequest.forAsset()
+                request.addResource(with: .photo, data: data, options: nil)
             }
-            saveLabel = "Saved"
+            saveState = .saved
         } catch {
-            onError("Saving failed: \(error.localizedDescription)")
+            previewError = "Saving failed: \(error.localizedDescription)"
         }
     }
 }
@@ -435,44 +710,74 @@ struct ShareSheet: UIViewControllerRepresentable {
 /// that negative scale flips the winding order and the inward faces would be culled.
 struct SphericalPanoramaView: UIViewRepresentable {
     let image: CGImage
+    var onInteraction: () -> Void = {}
+
+    func makeCoordinator() -> Coordinator { Coordinator(image: image) }
 
     func makeUIView(context: Context) -> SCNView {
         let view = SCNView()
         view.backgroundColor = .black
-        view.allowsCameraControl = true
-        view.scene = makeScene()
-        return view
-    }
-
-    func updateUIView(_ view: SCNView, context: Context) {}
-
-    private func makeScene() -> SCNScene {
-        let scene = SCNScene()
-
+        view.scene = SCNScene()
         let sphere = SCNSphere(radius: 10)
-        // The default 48 segments visibly facet a texture this wide.
         sphere.segmentCount = 96
         let material = SCNMaterial()
         material.diffuse.contents = UIImage(cgImage: image)
         material.isDoubleSided = true
-        // The panorama is emissive, not lit: no light source exists in this scene.
         material.lightingModel = .constant
         sphere.firstMaterial = material
+        let room = SCNNode(geometry: sphere)
+        room.scale = SCNVector3(-1, 1, 1)
+        view.scene?.rootNode.addChildNode(room)
+        let camera = context.coordinator.camera
+        view.scene?.rootNode.addChildNode(camera)
+        view.pointOfView = camera
+        context.coordinator.material = material
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pan(_:)))
+        pan.maximumNumberOfTouches = 1
+        view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pinch(_:))))
+        return view
+    }
 
-        let sphereNode = SCNNode(geometry: sphere)
-        sphereNode.scale = SCNVector3(-1, 1, 1)
-        scene.rootNode.addChildNode(sphereNode)
+    func updateUIView(_ view: SCNView, context: Context) {
+        context.coordinator.onInteraction = onInteraction
+        guard context.coordinator.image !== image else { return }
+        context.coordinator.image = image
+        context.coordinator.material?.diffuse.contents = UIImage(cgImage: image)
+    }
 
-        let camera = SCNCamera()
-        camera.fieldOfView = 80
-        // The camera sits at the sphere's centre, so the near plane must not clip it.
-        camera.zNear = 0.01
-        let cameraNode = SCNNode()
-        cameraNode.camera = camera
-        cameraNode.position = SCNVector3Zero
-        scene.rootNode.addChildNode(cameraNode)
+    final class Coordinator: NSObject {
+        let camera = SCNNode()
+        var material: SCNMaterial?
+        var image: CGImage
+        var onInteraction: () -> Void = {}
+        private var yaw: Float = 0
+        private var pitch: Float = 0
 
-        return scene
+        init(image: CGImage) {
+            self.image = image
+            camera.camera = SCNCamera()
+            camera.camera?.fieldOfView = 80
+            camera.camera?.zNear = 0.01
+        }
+
+        @objc func pan(_ gesture: UIPanGestureRecognizer) {
+            guard let view = gesture.view, view.bounds.height > 0 else { return }
+            onInteraction()
+            let movement = gesture.translation(in: view)
+            let radians = Float(camera.camera?.fieldOfView ?? 80) * .pi / 180 / Float(view.bounds.height)
+            yaw += Float(movement.x) * radians
+            pitch = max(-.pi / 2 + 0.02, min(.pi / 2 - 0.02, pitch + Float(movement.y) * radians))
+            camera.eulerAngles = SCNVector3(pitch, yaw, 0)
+            gesture.setTranslation(.zero, in: view)
+        }
+
+        @objc func pinch(_ gesture: UIPinchGestureRecognizer) {
+            guard gesture.scale > 0 else { return }
+            onInteraction()
+            camera.camera?.fieldOfView = max(30, min(100, (camera.camera?.fieldOfView ?? 80) / gesture.scale))
+            gesture.scale = 1
+        }
     }
 }
 
@@ -510,7 +815,7 @@ struct ARViewContainer: UIViewRepresentable {
         private var builtOriginYaw: Float?
 
         func sync(with manager: ARCaptureManager) {
-            guard manager.isSweeping, manager.sweepOriginEstablished else {
+            guard manager.isSweeping, manager.sweepOriginEstablished, !manager.isContinuing else {
                 clear()
                 return
             }

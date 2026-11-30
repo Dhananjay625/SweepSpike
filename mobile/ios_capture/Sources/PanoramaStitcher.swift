@@ -22,6 +22,8 @@ enum PanoramaStitcher {
         /// solid angle it represents.
         let coverage: Double
         let frameCount: Int
+        /// One bit per output pixel, white where no input frame contributed.
+        var missedAreas: CGImage? = nil
     }
 
     /// Excluded border, as a fraction of each image dimension. Lens distortion and
@@ -2013,6 +2015,20 @@ enum PanoramaStitcher {
 
         // `coverage` is measured BEFORE this, so the reported number stays honest about
         // what was actually captured rather than what was painted in.
+        // Capture provenance before fillHoles mutates the flags.
+        let maskStride = (width + 7) / 8
+        var missingBits = [UInt8](repeating: 0, count: maskStride * height)
+        for y in 0..<height {
+            for x in 0..<width where !coveredFlags[y * width + x] {
+                missingBits[y * maskStride + x / 8] |= 0x80 >> (x % 8)
+            }
+        }
+        let missedAreas = CGDataProvider(data: Data(missingBits) as CFData).flatMap {
+            CGImage(width: width, height: height, bitsPerComponent: 1, bitsPerPixel: 1,
+                    bytesPerRow: maskStride, space: CGColorSpaceCreateDeviceGray(),
+                    bitmapInfo: CGBitmapInfo(rawValue: 0), provider: $0, decode: nil,
+                    shouldInterpolate: false, intent: .defaultIntent)
+        }
         fillHoles(rgb: rgb, covered: coveredFlags, width: width, height: height)
 
         output.withUnsafeMutableBufferPointer { buffer in
@@ -2046,7 +2062,8 @@ enum PanoramaStitcher {
         return Result(
             image: image,
             coverage: totalSolidAngle > 0 ? coveredSolidAngle / totalSolidAngle : 0,
-            frameCount: frameCount
+            frameCount: frameCount,
+            missedAreas: missedAreas
         )
     }
 }

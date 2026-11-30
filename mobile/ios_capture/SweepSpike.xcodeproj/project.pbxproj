@@ -7,20 +7,36 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		08A55DA4088BF57C2BA392FA /* TourLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7CF14AD89BF03B18AC425B3 /* TourLibrary.swift */; };
+		0D2392CDB99FE8A9A072B95B /* SavedSweep.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6A7B8A466C195667CDBF35D /* SavedSweep.swift */; };
+		36E3BBB7A54F838BC3D79742 /* Projects.swift in Sources */ = {isa = PBXBuildFile; fileRef = 388067D77A37F294A15CB98B /* Projects.swift */; };
 		39181F8CBEBE04071C3E8428 /* SweepGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E49BC002470D1AAD22A5672 /* SweepGeometry.swift */; };
+		5AA3184C2546A154FB34384E /* DetailComparison.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9706EA0C9C9A7AD483B7CEB5 /* DetailComparison.swift */; };
 		5C7D610E5DC27939892D56B0 /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = D94F3FFE86CE8DD2DAFCDFF5 /* App.swift */; };
+		6E12DA6A5173320B2EA8C882 /* PanoramaImport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E1737318445E022988834EC /* PanoramaImport.swift */; };
+		76F074BE65A9CA0DB6969211 /* SavedSweepsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AE325909994E15EC1688809 /* SavedSweepsView.swift */; };
 		933D217AF0ADA42A6FFDA1C1 /* PanoramaStitcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0E086437EE84D6F6D3677A8 /* PanoramaStitcher.swift */; };
 		A4E6B87358BD1A25D217B8E5 /* Capture.swift in Sources */ = {isa = PBXBuildFile; fileRef = E24B69116825566F46FC1E66 /* Capture.swift */; };
+		C3E342CB63A74CA6E4126B02 /* Repair.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD1D0019B237EE9FD69C8C81 /* Repair.swift */; };
 		C4C9D9D386BF7B7C53AAA7A7 /* GraphCut.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE8FDDB2041AE6BFD3C55F1D /* GraphCut.swift */; };
+		D30802A1C038C53952ABEEE4 /* Continuation.swift in Sources */ = {isa = PBXBuildFile; fileRef = E86D049C5C1252369AB0D895 /* Continuation.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		0E1737318445E022988834EC /* PanoramaImport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanoramaImport.swift; sourceTree = "<group>"; };
 		34647D811FD880F7CB0D0620 /* SweepSpike.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = SweepSpike.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		388067D77A37F294A15CB98B /* Projects.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Projects.swift; sourceTree = "<group>"; };
+		3AE325909994E15EC1688809 /* SavedSweepsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SavedSweepsView.swift; sourceTree = "<group>"; };
 		7E49BC002470D1AAD22A5672 /* SweepGeometry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SweepGeometry.swift; sourceTree = "<group>"; };
+		9706EA0C9C9A7AD483B7CEB5 /* DetailComparison.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetailComparison.swift; sourceTree = "<group>"; };
+		A7CF14AD89BF03B18AC425B3 /* TourLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TourLibrary.swift; sourceTree = "<group>"; };
 		D0E086437EE84D6F6D3677A8 /* PanoramaStitcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanoramaStitcher.swift; sourceTree = "<group>"; };
 		D94F3FFE86CE8DD2DAFCDFF5 /* App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
 		DE8FDDB2041AE6BFD3C55F1D /* GraphCut.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GraphCut.swift; sourceTree = "<group>"; };
 		E24B69116825566F46FC1E66 /* Capture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Capture.swift; sourceTree = "<group>"; };
+		E6A7B8A466C195667CDBF35D /* SavedSweep.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SavedSweep.swift; sourceTree = "<group>"; };
+		E86D049C5C1252369AB0D895 /* Continuation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Continuation.swift; sourceTree = "<group>"; };
+		FD1D0019B237EE9FD69C8C81 /* Repair.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Repair.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -37,9 +53,17 @@
 			children = (
 				D94F3FFE86CE8DD2DAFCDFF5 /* App.swift */,
 				E24B69116825566F46FC1E66 /* Capture.swift */,
+				E86D049C5C1252369AB0D895 /* Continuation.swift */,
+				9706EA0C9C9A7AD483B7CEB5 /* DetailComparison.swift */,
 				DE8FDDB2041AE6BFD3C55F1D /* GraphCut.swift */,
+				0E1737318445E022988834EC /* PanoramaImport.swift */,
 				D0E086437EE84D6F6D3677A8 /* PanoramaStitcher.swift */,
+				388067D77A37F294A15CB98B /* Projects.swift */,
+				FD1D0019B237EE9FD69C8C81 /* Repair.swift */,
+				E6A7B8A466C195667CDBF35D /* SavedSweep.swift */,
+				3AE325909994E15EC1688809 /* SavedSweepsView.swift */,
 				7E49BC002470D1AAD22A5672 /* SweepGeometry.swift */,
+				A7CF14AD89BF03B18AC425B3 /* TourLibrary.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -113,9 +137,17 @@
 			files = (
 				5C7D610E5DC27939892D56B0 /* App.swift in Sources */,
 				A4E6B87358BD1A25D217B8E5 /* Capture.swift in Sources */,
+				D30802A1C038C53952ABEEE4 /* Continuation.swift in Sources */,
+				5AA3184C2546A154FB34384E /* DetailComparison.swift in Sources */,
 				C4C9D9D386BF7B7C53AAA7A7 /* GraphCut.swift in Sources */,
+				6E12DA6A5173320B2EA8C882 /* PanoramaImport.swift in Sources */,
 				933D217AF0ADA42A6FFDA1C1 /* PanoramaStitcher.swift in Sources */,
+				36E3BBB7A54F838BC3D79742 /* Projects.swift in Sources */,
+				C3E342CB63A74CA6E4126B02 /* Repair.swift in Sources */,
+				0D2392CDB99FE8A9A072B95B /* SavedSweep.swift in Sources */,
+				76F074BE65A9CA0DB6969211 /* SavedSweepsView.swift in Sources */,
 				39181F8CBEBE04071C3E8428 /* SweepGeometry.swift in Sources */,
+				08A55DA4088BF57C2BA392FA /* TourLibrary.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
