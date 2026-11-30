@@ -381,6 +381,8 @@ struct ContentView: View {
             return
         }
 
+        // Fix the location while stitching runs; a first-time permission prompt shows over the progress view.
+        let locating = Task { await SweepLocator.current() }
         let worldMap = await manager.archiveWorldMap()
         let frames = sweep.frames
         let originYaw = sweep.originYaw
@@ -388,7 +390,7 @@ struct ContentView: View {
         let progressModel = progress
         let result = await Task.detached(priority: .userInitiated) { () -> PanoramaStitcher.Result? in
             PanoramaStitcher.stitch(
-                frames: frames, originYaw: originYaw, originPosition: originPosition
+                frames: frames.map(\.withoutDepth), originYaw: originYaw, originPosition: originPosition
             ) { fraction in
                 Task { @MainActor in progressModel.fraction = fraction }
             }
@@ -402,8 +404,9 @@ struct ContentView: View {
         detailSample = sweep.detailSample
         captureResult = result
         panorama = result.image
+        let location = await locating.value
         let saved = SavedSweep(id: manager.sweepID, frames: frames, originYaw: originYaw,
-            originPosition: originPosition, result: result, worldMap: worldMap)
+            originPosition: originPosition, result: result, worldMap: worldMap, location: location)
         do {
             try await SavedSweepStore.shared.save(saved)
             savedSweepID = saved.id
@@ -527,6 +530,9 @@ struct PanoramaPreview: View {
                         NavigationLink("Review missed areas") {
                             GapReview(image: image, mask: mask, onContinue: onContinue)
                         }
+                    }
+                    if let savedSweepID {
+                        NavigationLink("Room model and location") { RoomModelView(sweepID: savedSweepID) }
                     }
                     if let detailSample {
                         NavigationLink("Compare detail") {

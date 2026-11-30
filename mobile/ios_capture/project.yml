@@ -24,6 +24,10 @@ targets:
         NSPhotoLibraryAddUsageDescription: >-
           SweepSpike saves the stitched panorama to your photo library so you
           can inspect its quality.
+        NSLocationWhenInUseUsageDescription: >-
+          SweepSpike records where each sweep was captured so its room model
+          shows the building. The location stays on this iPhone and is never
+          added to exported panoramas.
     settings:
       base:
         # Apple requires this to be globally unique, even for a free personal team.

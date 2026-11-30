@@ -22,6 +22,8 @@
 	<string>1</string>
 	<key>NSCameraUsageDescription</key>
 	<string>SweepSpike uses the camera to capture the 360 degree panorama frames that make up a sweep.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>SweepSpike records where each sweep was captured so its room model shows the building. The location stays on this iPhone and is never added to exported panoramas.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>SweepSpike saves the stitched panorama to your photo library so you can inspect its quality.</string>
 	<key>UILaunchScreen</key>

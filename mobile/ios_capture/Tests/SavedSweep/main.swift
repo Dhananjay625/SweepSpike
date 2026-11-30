@@ -152,6 +152,92 @@ struct SavedSweepTest {
         precondition(recoveredPixels > 0)
         precondition(missed(reopenedPartial.result, 0, 64) && !missed(repaired.result, 0, 64))
         precondition(missed(repaired.result, 129, 0), "Unseen ceiling must remain flagged")
-        print("PASS: saved sweep frames/depth/mask/map round-trip, Photos UUID, update/reopen/list, invalid save rollback, corrupt/missing files and traversal rejection; persisted rescan/restitch increases coverage and preserves capture provenance")
+
+        // One unreadable archive must not hide the healthy ones, and must stay deletable.
+        let damagedID = UUID()
+        let damagedDirectory = root.appendingPathComponent(damagedID.uuidString)
+        try files.createDirectory(at: damagedDirectory, withIntermediateDirectories: true)
+        try Data("not a revision".utf8).write(to: damagedDirectory.appendingPathComponent("current"))
+        let withDamaged = try await store.list()
+        precondition(withDamaged.count == 3, "A damaged archive hid the healthy saved sweeps")
+        precondition(withDamaged.filter(\.isDamaged).map(\.id) == [damagedID])
+        precondition(withDamaged.last?.id == damagedID, "Damaged archives sort after real sweeps")
+
+        try await store.delete(damagedID)
+        try await store.delete(repairID)
+        try await store.delete(repairID)
+        precondition(!files.fileExists(atPath: damagedDirectory.path))
+        let afterDelete = try await store.list()
+        precondition(afterDelete.map(\.id) == [id], "Delete removed the wrong sweep")
+
+        let backup = try URL(fileURLWithPath: root.path).resourceValues(forKeys: [.isExcludedFromBackupKey])
+        precondition(backup.isExcludedFromBackup == true, "Raw sweep frames must stay out of device backups")
+
+        // Room model streams frames; only medium/high-confidence depth pixels become points.
+        let roomPoints = try await store.roomModel(id)
+        precondition(roomPoints?.points.isEmpty == false, "Saved LiDAR depth must produce a room model")
+        let flatID = UUID()
+        try await store.save(SavedSweep(id: flatID, frames: [CapturedFrame(width: 8, height: 8, pixels: frame.pixels,
+            transform: pose, intrinsics: intrinsics)], originYaw: 0, originPosition: .zero, result: result, worldMap: nil))
+        let flatModel = try await store.roomModel(flatID)
+        precondition(flatModel == nil, "A sweep without LiDAR depth has no room model")
+
+        // Location is stored with the sweep, kept when a later save has no fix, and validated.
+        let placeID = UUID()
+        let place = SavedLocation(latitude: 51.5, longitude: -0.12, accuracy: 25, address: "Example Hall, Testville")
+        try await store.save(SavedSweep(id: placeID, frames: [frame], originYaw: 0, originPosition: .zero,
+                                        result: result, worldMap: nil, location: place))
+        let tagged = try await store.location(placeID)
+        let listedPlace = try await store.list().first { $0.id == placeID }
+        precondition(tagged == place && listedPlace?.address == place.address)
+        try await store.save(SavedSweep(id: placeID, frames: [frame], originYaw: 0, originPosition: .zero,
+                                        result: result, worldMap: nil))
+        let kept = try await store.location(placeID)
+        precondition(kept == place, "A continuation without a GPS fix lost the location")
+        let legacy = try await store.location(id)
+        precondition(legacy == nil, "Archives saved before tagging must still open")
+        do {
+            try await store.save(SavedSweep(id: UUID(), frames: [frame], originYaw: 0, originPosition: .zero, result: result,
+                worldMap: nil, location: SavedLocation(latitude: .nan, longitude: 0, accuracy: 5, address: nil)))
+            fatalError("Invalid location accepted")
+        } catch SavedSweepStore.Failure.invalidArchive {}
+        // Building alignment lives beside the sweep: survives later saves, goes with delete.
+        let aligned = BuildingPlacement(buildingID: 42, rotation: 0.3, offsetX: 1.5, offsetZ: -2, floor: 3)
+        let unaligned = try await store.placement(placeID)
+        precondition(unaligned == nil)
+        try await store.savePlacement(aligned, for: placeID)
+        try await store.save(SavedSweep(id: placeID, frames: [frame], originYaw: 0, originPosition: .zero,
+                                        result: result, worldMap: nil))
+        let reloaded = try await store.placement(placeID)
+        precondition(reloaded == aligned, "A later save dropped the building alignment")
+        do {
+            try await store.savePlacement(BuildingPlacement(buildingID: 1, rotation: .infinity, offsetX: 0,
+                                                            offsetZ: 0, floor: 0), for: placeID)
+            fatalError("Invalid placement accepted")
+        } catch SavedSweepStore.Failure.invalidArchive {}
+        do {
+            try await store.savePlacement(aligned, for: UUID())
+            fatalError("Placement saved for a sweep that does not exist")
+        } catch SavedSweepStore.Failure.invalidArchive {}
+        // Building outlines are cached after the first fetch, so reopening works offline.
+        let noCache = try await store.buildingData(placeID)
+        precondition(noCache == nil)
+        let outlines = Data(#"{"elements":[]}"#.utf8)
+        try await store.saveBuildingData(outlines, for: placeID)
+        let cached = try await store.buildingData(placeID)
+        precondition(cached == outlines)
+        do {
+            try await store.saveBuildingData(Data(count: OverpassQuery.maxResponseBytes + 1), for: placeID)
+            fatalError("Oversized building cache accepted")
+        } catch SavedSweepStore.Failure.invalidArchive {}
+        try await store.delete(placeID)
+        let afterDeletion = try await store.placement(placeID)
+        let cacheAfterDeletion = try await store.buildingData(placeID)
+        precondition(afterDeletion == nil && cacheAfterDeletion == nil)
+
+        let exported = try SavedSweepStore.jpegData(result.image, sweepID: placeID)
+        precondition(!String(decoding: exported, as: UTF8.self).contains("Testville"),
+                     "Exported panoramas must never carry the location")
+        print("PASS: saved sweep frames/depth/mask/map round-trip, Photos UUID, update/reopen/list, invalid save rollback, corrupt/missing files and traversal rejection; persisted rescan/restitch increases coverage and preserves capture provenance; damaged archives listed without blocking; delete; backup exclusion; streamed room model; location stored, preserved, validated and never exported; building placement and outline cache")
     }
 }

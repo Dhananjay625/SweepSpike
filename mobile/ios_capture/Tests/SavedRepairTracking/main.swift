@@ -14,4 +14,10 @@ gate.observe(normal: true, hasRestoredAnchor: true)
 precondition(gate.isAligned, "A restored map with normal tracking must work even if no relocalizing frame was delivered")
 gate = SavedRepairAlignment()
 precondition(!gate.isAligned, "Each restoration needs its own anchor confirmation")
-print("PASS: saved continuation requires normal tracking plus its unique restored-map anchor, without depending on an intermediate callback.")
+
+precondition(!TrackingCondition.normal.invalidatesRepair)
+precondition(!TrackingCondition.degraded.invalidatesRepair,
+    "A fast turn or blank ceiling must pause capture, not end the repair")
+precondition(TrackingCondition.reestablishing.invalidatesRepair,
+    "Relocalising or re-initialising can move the world origin")
+print("PASS: saved continuation requires normal tracking plus its unique restored-map anchor, without depending on an intermediate callback; only re-established tracking ends a repair.")

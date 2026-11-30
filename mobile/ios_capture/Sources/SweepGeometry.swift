@@ -665,6 +665,30 @@ struct SavedRepairAlignment {
     }
 }
 
+extension CapturedFrame {
+    /// Stitcher input stays depth-free (the run-6 projection); depth feeds the room model only.
+    var withoutDepth: CapturedFrame {
+        var frame = self
+        frame.depths = nil
+        frame.depthConfidence = nil
+        frame.depthWidth = 0
+        frame.depthHeight = 0
+        return frame
+    }
+}
+
+/// ARKit tracking reduced to what repair needs, so the policy is host-testable.
+enum TrackingCondition {
+    case normal
+    /// Fast turns or blank surfaces: frames are unusable, but world coordinates hold.
+    case degraded
+    /// Initialising, relocalising or unavailable: the world origin may move.
+    case reestablishing
+
+    /// Only re-established tracking can misalign new frames with the saved ones.
+    var invalidatesRepair: Bool { self == .reestablishing }
+}
+
 enum SweepError: LocalizedError {
     case noFrames
     case stitchFailed

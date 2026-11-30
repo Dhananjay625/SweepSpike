@@ -265,16 +265,14 @@ final class ARCaptureManager: NSObject, ObservableObject {
         // Gated on the device actually supporting it rather than assumed: a non-Pro iPhone runs
         // this same build and must simply fall back to the old rotation-only path, which is what
         // `CapturedFrame.depths == nil` already selects.
-        // REVERTED TO RUN 6 (2026-08-06). `.sceneDepth` was enabled for run 14 and did not
-        // exist at run 6. Leaving it off means `CapturedFrame.depths` is nil for every frame,
-        // which `PanoramaStitcher` already treats as "no depth" and falls back to the
-        // rotation-only model — a byte-exact restoration of the sixth-run projection, not an
-        // approximation of it. The extraction code below is retained and unused. Restore the
-        // `frameSemantics.insert(.sceneDepth)` call to re-enable.
-        //
-        // if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
-        //     configuration.frameSemantics.insert(.sceneDepth)
-        // }
+        // STITCHING STAYS RUN 6 (2026-08-06 revert). Depth is recorded again (2026-11-30) for the
+        // room model and floor plan only: ContentView strips it with `withoutDepth` before
+        // `PanoramaStitcher` runs, so the stitcher still takes its rotation-only path — a
+        // byte-exact run-6 projection (Tests/RoomModel checks this). Smoothed depth is steadier
+        // across frames, which is what the point cloud needs.
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
+            configuration.frameSemantics.insert(.smoothedSceneDepth)
+        }
         if initialWorldMap == nil {
             sessionQueue.async { [state] in
                 state.repairValid = false
@@ -531,6 +529,14 @@ extension ARCaptureManager: ARSessionDelegate {
         invalidateRepair()
     }
 
+    nonisolated private static func condition(of tracking: ARCamera.TrackingState) -> TrackingCondition {
+        switch tracking {
+        case .normal: return .normal
+        case .limited(.excessiveMotion), .limited(.insufficientFeatures): return .degraded
+        case .limited, .notAvailable: return .reestablishing
+        }
+    }
+
     nonisolated private func invalidateRepair() {
         guard state.hasOrigin, state.repairValid else { return }
         state.repairValid = false
@@ -563,7 +569,9 @@ extension ARCaptureManager: ARSessionDelegate {
                 self?.status = "Room recognised. Keep the lens near the original spot and scan the remaining pink areas."
             }
         }
-        if !isNormal { invalidateRepair() }
+        // Fast turns and blank ceilings only pause capture (the guard below skips them);
+        // ending the repair is reserved for states that can move the world origin.
+        if Self.condition(of: camera.trackingState).invalidatesRepair { invalidateRepair() }
         if state.lastReportedTrackingIsGood != isNormal {
             state.lastReportedTrackingIsGood = isNormal
             Task { @MainActor [weak self] in self?.trackingIsGood = isNormal }
